@@ -3,13 +3,16 @@ import { ValgorSimulation as Simulation } from '../simulation/ValgorSimulation.j
 import { FREEDOMS } from '../simulation/constants.js';
 import AnalyticsChart from './AnalyticsChart.js';
 import StatCard from './StatCard.js';
+import { voronoi } from 'd3-voronoi';
 
 const ValgorSimulationComponent = () => {
   const [simulation, setSimulation] = useState(null);
   const [stats, setStats] = useState({});
   const [showAnalytics, setShowAnalytics] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [speed, setSpeed] = useState(500); // milliseconds between rotations
+  const [speed, setSpeed] = useState(500);
+  const [viewMode, setViewMode] = useState('voronoi'); // 'points' or 'voronoi'
+  const canvasRef = useRef(null);
   const intervalRef = useRef(null);
 
   useEffect(() => {
@@ -17,7 +20,6 @@ const ValgorSimulationComponent = () => {
     setSimulation(newSimulation);
     updateStats(newSimulation);
     
-    // Cleanup interval on unmount
     return () => {
       if (intervalRef.current) {
         clearInterval(intervalRef.current);
@@ -43,7 +45,97 @@ const ValgorSimulationComponent = () => {
         clearInterval(intervalRef.current);
       }
     };
-  }, [isPlaying, speed, simulation]); // Added simulation to dependencies
+  }, [isPlaying, speed, simulation]);
+
+  // Draw Voronoi diagram when simulation updates
+  useEffect(() => {
+    if (simulation && canvasRef.current && viewMode === 'voronoi') {
+      drawVoronoiDiagram();
+    }
+  }, [simulation, viewMode]);
+
+  const drawVoronoiDiagram = () => {
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const width = canvas.width;
+    const height = canvas.height;
+
+    // Clear canvas
+    ctx.clearRect(0, 0, width, height);
+
+    // Convert Valgorian positions to points for Voronoi
+    const points = Array.from(simulation.valgorians.values()).map(valgorian => [
+      (valgorian.x / 100) * width,
+      (valgorian.y / 100) * height
+    ]);
+
+    // Create Voronoi diagram
+    const voronoiDiagram = voronoi()
+      .extent([[0, 0], [width, height]])
+      (points);
+
+    // Draw Voronoi cells colored by constituency
+    voronoiDiagram.polygons().forEach((polygon, i) => {
+      if (!polygon) return;
+      
+      const valgorian = Array.from(simulation.valgorians.values())[i];
+      const constituency = simulation.getConstituency(valgorian.id);
+      
+      if (constituency) {
+        ctx.fillStyle = constituency.color;
+        ctx.strokeStyle = '#333';
+        ctx.lineWidth = 1;
+        
+        ctx.beginPath();
+        polygon.forEach((point, j) => {
+          if (j === 0) {
+            ctx.moveTo(point[0], point[1]);
+          } else {
+            ctx.lineTo(point[0], point[1]);
+          }
+        });
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    });
+
+    // Draw Valgorians as dots on top
+    Array.from(simulation.valgorians.values()).forEach(valgorian => {
+      const x = (valgorian.x / 100) * width;
+      const y = (valgorian.y / 100) * height;
+      const constituency = simulation.getConstituency(valgorian.id);
+      const isSeparatist = Array.isArray(simulation.separatistMovements) && 
+        simulation.separatistMovements.some(movement => 
+          movement.members && Array.isArray(movement.members) && 
+          movement.members.some(m => m.id === valgorian.id)
+        );
+
+      // Draw Valgorian dot
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.arc(x, y, 3, 0, 2 * Math.PI);
+      ctx.fill();
+
+      // Draw separatist indicator
+      if (isSeparatist) {
+        ctx.strokeStyle = '#FF4444';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, 2 * Math.PI);
+        ctx.stroke();
+      }
+
+      // Draw happiness indicator
+      if (valgorian.happiness < 0.7) {
+        ctx.strokeStyle = '#FF4444';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(x, y, 8, 0, 2 * Math.PI);
+        ctx.stroke();
+      }
+    });
+  };
 
   const updateStats = (sim) => {
     if (!sim) return;
@@ -51,12 +143,18 @@ const ValgorSimulationComponent = () => {
     let totalHappiness = 0;
     let totalFreedoms = 0;
     let totalDeniedFreedoms = 0;
+    let activeMovers = 0;
     const constituencySizes = [];
 
     sim.valgorians.forEach(valgorian => {
       totalHappiness += valgorian.happiness;
       totalFreedoms += valgorian.desiredFreedoms.size;
       totalDeniedFreedoms += valgorian.deniedFreedoms.size;
+      
+      // Count Valgorians who moved recently
+      if (sim.rotation - valgorian.lastMoveAttempt <= 3) {
+        activeMovers++;
+      }
     });
 
     sim.constituencies.forEach(constituency => {
@@ -76,7 +174,9 @@ const ValgorSimulationComponent = () => {
       rotation: sim.rotation,
       persistentConflicts: sim.persistentConflicts.size,
       separatistMovements: Array.isArray(sim.separatistMovements) ? sim.separatistMovements.length : 0,
-      stability: stability
+      stability: stability,
+      activeMovers: activeMovers,
+      movementRate: (activeMovers / sim.valgorians.size).toFixed(3),
     });
   };
 
@@ -155,6 +255,8 @@ const ValgorSimulationComponent = () => {
           <StatCard title="Freedom Denial Rate" value={stats.freedomDenialRate} />
           <StatCard title="Separatist Movements" value={stats.separatistMovements} />
           <StatCard title="Stability Score" value={stats.stability} />
+          <StatCard title="Active Movers" value={stats.activeMovers} />
+          <StatCard title="Movement Rate" value={stats.movementRate} />
         </div>
       </div>
 
@@ -295,6 +397,93 @@ const ValgorSimulationComponent = () => {
         >
           {showAnalytics ? '📊 Hide Analytics' : '📊 Show Analytics'}
         </button>
+        {/* View Mode Toggle */}
+        <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+          <span style={{ fontSize: '14px', color: '#666' }}>View:</span>
+          <button 
+            onClick={() => setViewMode('points')}
+            style={{
+              padding: '8px 12px',
+              fontSize: '14px',
+              backgroundColor: viewMode === 'points' ? '#45B7D1' : '#e0e0e0',
+              color: viewMode === 'points' ? 'white' : '#666',
+              border: 'none',
+              borderRadius: '5px',
+              cursor: 'pointer'
+            }}
+          >
+            Points
+          </button>
+          <button 
+            onClick={() => setViewMode('voronoi')}
+            style={{
+              padding: '8px 12px',
+              fontSize: '14px',
+              backgroundColor: viewMode === 'voronoi' ? '#45B7D1' : '#e0e0e0',
+              color: viewMode === 'voronoi' ? 'white' : '#666',
+              border: 'none',
+              borderRadius: '5px',
+              cursor: 'pointer'
+            }}
+          >
+            Voronoi States
+          </button>
+        </div>
+      </div>
+
+      {/* Visualization Area */}
+      <div style={{ 
+        position: 'relative', 
+        width: '100%', 
+        height: '600px', 
+        border: '1px solid #ccc', 
+        backgroundColor: '#f9f9f9', 
+        marginBottom: '20px',
+        overflow: 'hidden'
+      }}>
+        {viewMode === 'points' ? (
+          // Original points view
+          Array.from(simulation.valgorians.values()).map(valgorian => {
+            const constituency = simulation.getConstituency(valgorian.id);
+            const isSeparatist = separatistMovements.some(movement => 
+              movement.members && Array.isArray(movement.members) && movement.members.some(m => m.id === valgorian.id)
+            );
+            
+            return (
+              <div
+                key={valgorian.id}
+                style={{
+                  position: 'absolute',
+                  left: `${valgorian.x}%`,
+                  top: `${valgorian.y}%`,
+                  width: '8px',
+                  height: '8px',
+                  backgroundColor: constituency ? constituency.color : '#ccc',
+                  borderRadius: '50%',
+                  border: isSeparatist ? '2px solid #FF4444' : `1px solid ${valgorian.happiness > 0.7 ? 'transparent' : '#ff4444'}`,
+                  opacity: valgorian.happiness,
+                  transform: `scale(${0.8 + valgorian.happiness * 0.4})`,
+                  boxShadow: isSeparatist ? '0 0 8px #FF4444' : 'none',
+                  transition: isPlaying ? 'all 0.3s ease' : 'none'
+                }}
+                title={`Valgorian ${valgorian.id}
+Happiness: ${(valgorian.happiness * 100).toFixed(1)}%
+Freedoms: ${valgorian.getCurrentFreedoms().size}/${valgorian.desiredFreedoms.size}
+Age: ${valgorian.age}
+Constituency: ${valgorian.constituency}
+${isSeparatist ? 'ACTIVE SEPARATIST' : ''}`}
+              />
+            );
+          })
+        ) : (
+          // Voronoi view
+          <canvas
+            ref={canvasRef}
+            width={800}
+            height={600}
+            style={{ width: '100%', height: '100%' }}
+          />
+        )}
       </div>
 
       {/* Status Indicator */}
@@ -321,41 +510,6 @@ const ValgorSimulationComponent = () => {
           </div>
         </div>
       )}
-
-      <div style={{ position: 'relative', width: '100%', height: '600px', border: '1px solid #ccc', backgroundColor: '#f9f9f9', marginBottom: '20px' }}>
-        {Array.from(simulation.valgorians.values()).map(valgorian => {
-          const constituency = simulation.getConstituency(valgorian.id);
-          const isSeparatist = separatistMovements.some(movement => 
-            movement.members && Array.isArray(movement.members) && movement.members.some(m => m.id === valgorian.id)
-          );
-          
-          return (
-            <div
-              key={valgorian.id}
-              style={{
-                position: 'absolute',
-                left: `${valgorian.x}%`,
-                top: `${valgorian.y}%`,
-                width: '8px',
-                height: '8px',
-                backgroundColor: constituency ? constituency.color : '#ccc',
-                borderRadius: '50%',
-                border: isSeparatist ? '2px solid #FF4444' : `1px solid ${valgorian.happiness > 0.7 ? 'transparent' : '#ff4444'}`,
-                opacity: valgorian.happiness,
-                transform: `scale(${0.8 + valgorian.happiness * 0.4})`,
-                boxShadow: isSeparatist ? '0 0 8px #FF4444' : 'none',
-                transition: isPlaying ? 'all 0.3s ease' : 'none' // Smooth transitions only when playing
-              }}
-              title={`Valgorian ${valgorian.id}
-Happiness: ${(valgorian.happiness * 100).toFixed(1)}%
-Freedoms: ${valgorian.getCurrentFreedoms().size}/${valgorian.desiredFreedoms.size}
-Age: ${valgorian.age}
-Constituency: ${valgorian.constituency}
-${isSeparatist ? 'ACTIVE SEPARATIST' : ''}`}
-            />
-          );
-        })}
-      </div>
 
       <div style={{ marginTop: '20px' }}>
         <h3>Freedom Key</h3>

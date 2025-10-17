@@ -150,6 +150,7 @@ export class ValgorSimulation {
 
   simulateRotation() {
     this.detectConflicts();
+    this.processIndividualDecisions();
     
     const conflictsToProcess = this.conflicts.slice(0, 
       Math.ceil(this.conflicts.length * SIMULATION_CONFIG.CONFLICTS_PER_ROTATION));
@@ -394,5 +395,160 @@ export class ValgorSimulation {
       avgHappiness: totalHappiness / this.valgorians.size
     };
     this.history.push(snapshot);
+  }
+
+  processIndividualDecisions() {
+    this.valgorians.forEach(valgorian => {
+      // Update cooldowns
+      if (valgorian.movementCooldown > 0) {
+        valgorian.movementCooldown--;
+      }
+
+      // Chance to join existing separatist movement (5% per unhappy Valgorian)
+      if (valgorian.happiness < 0.6 && Math.random() < 0.05) {
+        valgorian.tryJoinSeparatistMovement(this); // Pass 'this' simulation reference
+        return;
+      }
+
+      if (valgorian.happiness >= 0.7) {
+        return; // Skip movement for happy Valgorians
+      }
+
+      // Multiple reasons to move:
+      
+      // 1. Basic unhappiness (increased chance)
+      if (valgorian.happiness < 0.7 && Math.random() < 0.15) { // Was 0.08
+        valgorian.attemptRandomMove(this);
+      }
+      
+      // 2. Recent conflict victim
+      else if (this.isRecentConflictParticipant(valgorian) && Math.random() < 0.25) {
+        valgorian.attemptRandomMove(this);
+      }
+      
+      // 3. Join friends/cluster with similar freedoms
+      else if (this.shouldClusterWithSimilar(valgorian) && Math.random() < 0.1) {
+        this.attemptDirectedMove(valgorian);
+      }
+      
+      // 4. Random exploration (even happy Valgorians move sometimes)
+      else if (Math.random() < 0.02) { // 2% chance for random exploration
+        valgorian.attemptRandomMove(this);
+      }
+
+      // Separatist movement joining (keep existing)
+      if (valgorian.happiness < 0.6 && Math.random() < 0.05) {
+        valgorian.tryJoinSeparatistMovement(this);
+      }
+    });
+  }
+
+  tryJoinSeparatistMovement(valgorian) {
+    const compatibleMovements = this.separatistMovements.filter(movement => 
+      movement.constituency === valgorian.constituency &&
+      !movement.members.includes(valgorian)
+    );
+    
+    if (compatibleMovements.length > 0) {
+      const chosenMovement = compatibleMovements[Math.floor(Math.random() * compatibleMovements.length)];
+      chosenMovement.members.push(valgorian);
+      valgorian.lastSecessionAttempt = this.rotation;
+    }
+  }
+  // Helper methods for new movement triggers
+  isRecentConflictParticipant(valgorian) {
+    return Array.from(this.persistentConflicts.values()).some(conflict => 
+      (conflict.valgorian1.id === valgorian.id || conflict.valgorian2.id === valgorian.id) &&
+      conflict.attempts > 2
+    );
+  }
+
+  shouldClusterWithSimilar(valgorian) {
+    const nearby = this.findNearbyValgorians(valgorian, 15);
+    const similarCount = nearby.filter(other => 
+      other.constituency !== valgorian.constituency &&
+      this.calculateFreedomSimilarity(valgorian, other) > 0.8
+    ).length;
+    
+    return similarCount >= 2; // Move toward areas with similar-minded Valgorians
+  }
+
+  // In ValgorSimulation.js - update attemptDirectedMove
+  attemptDirectedMove(valgorian) {
+    // Find constituencies with high freedom compatibility
+    const compatibleAreas = this.findCompatibleAreas(valgorian);
+    if (compatibleAreas.length > 0) {
+      const target = compatibleAreas[Math.floor(Math.random() * compatibleAreas.length)];
+      // Move toward the compatible area
+      valgorian.x = Math.max(0, Math.min(100, target.x + (Math.random() - 0.5) * 10));
+      valgorian.y = Math.max(0, Math.min(100, target.y + (Math.random() - 0.5) * 10));
+      valgorian.lastMoveAttempt = this.rotation;
+      valgorian.movementCooldown = 1;
+      
+      // NEW: Restore freedom for directed moves too
+      if (valgorian.deniedFreedoms.size > 0) {
+        const freedomsArray = Array.from(valgorian.deniedFreedoms);
+        const freedomToRestore = freedomsArray[Math.floor(Math.random() * freedomsArray.length)];
+        valgorian.deniedFreedoms.delete(freedomToRestore);
+        console.log(`Valgorian ${valgorian.id} regained freedom: ${freedomToRestore} by moving to compatible area`);
+      }
+    } else {
+      // Fall back to random move (which will also restore freedom)
+      valgorian.attemptRandomMove(this);
+    }
+  }
+
+  findCompatibleAreas(valgorian) {
+    const areas = [];
+    this.constituencies.forEach(constituency => {
+      if (constituency.id !== valgorian.constituency) {
+        const compatibility = this.calculateConstituencyCompatibility(valgorian, constituency);
+        if (compatibility > 0.7) {
+          // Get average position of constituency members
+          let totalX = 0, totalY = 0, count = 0;
+          constituency.members.forEach(memberId => {
+            const member = this.valgorians.get(memberId);
+            if (member) {
+              totalX += member.x;
+              totalY += member.y;
+              count++;
+            }
+          });
+          if (count > 0) {
+            areas.push({
+              x: totalX / count,
+              y: totalY / count,
+              compatibility: compatibility
+            });
+          }
+        }
+      }
+    });
+    return areas;
+  }
+
+  calculateConstituencyCompatibility(valgorian, constituency) {
+    let totalSimilarity = 0;
+    let count = 0;
+    
+    constituency.members.forEach(memberId => {
+      const member = this.valgorians.get(memberId);
+      if (member && member.id !== valgorian.id) {
+        totalSimilarity += this.calculateFreedomSimilarity(valgorian, member);
+        count++;
+      }
+    });
+    
+    return count > 0 ? totalSimilarity / count : 0;
+  }
+
+  calculateFreedomSimilarity(valgorian1, valgorian2) {
+    const freedoms1 = valgorian1.getCurrentFreedoms();
+    const freedoms2 = valgorian2.getCurrentFreedoms();
+    
+    const intersection = new Set([...freedoms1].filter(x => freedoms2.has(x)));
+    const union = new Set([...freedoms1, ...freedoms2]);
+    
+    return union.size > 0 ? intersection.size / union.size : 0;
   }
 }
